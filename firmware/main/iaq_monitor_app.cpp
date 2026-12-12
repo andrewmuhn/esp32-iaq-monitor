@@ -19,6 +19,9 @@ namespace {
     constexpr int64_t DISPLAY_REFRESH_INTERVAL_US =
         5LL * 60LL * 1000000LL;
 
+    // Allow for the SCD41's five-second cadence and a blocking e-paper refresh.
+    constexpr int64_t CO2_MAX_AGE_US = 30LL * 1000000LL;
+
     constexpr Pms5003Config PMS_CONFIG = {
         .uart_port = UART_NUM_2,
         .rx_pin = GPIO_NUM_16,
@@ -158,15 +161,30 @@ esp_err_t IAQMonitorApp::display_current_readings(
     );
 }
 
-void IAQMonitorApp::update_display_if_needed() {
-    const bool have_complete_live_reading =
+void IAQMonitorApp::update_display_if_needed(bool has_fresh_particulates) {
+    const int64_t now_us = esp_timer_get_time();
+
+    if (
         latest_readings_.co2_valid &&
+        now_us - last_co2_measurement_us_ >= CO2_MAX_AGE_US
+    ) {
+        latest_readings_.co2_valid = false;
+    }
+
+    const bool co2_validity_changed =
+        first_live_dashboard_rendered_ &&
+        latest_readings_.co2_valid != last_displayed_co2_valid_;
+
+    const bool have_required_readings =
         latest_readings_.pm2_5_valid &&
         latest_readings_.pm10_valid &&
         latest_readings_.temperature_valid &&
         latest_readings_.humidity_valid;
 
-    if (!have_complete_live_reading) {
+    if (
+        !have_required_readings ||
+        (!has_fresh_particulates && !co2_validity_changed)
+    ) {
         return;
     }
 
@@ -175,8 +193,6 @@ void IAQMonitorApp::update_display_if_needed() {
 
     const bool first_refresh =
         !first_live_dashboard_rendered_;
-
-    const int64_t now_us = esp_timer_get_time();
 
     const bool scheduled_refresh =
         first_live_dashboard_rendered_ &&
@@ -190,7 +206,8 @@ void IAQMonitorApp::update_display_if_needed() {
     if (
         !first_refresh &&
         !scheduled_refresh &&
-        !overall_score_changed
+        !overall_score_changed &&
+        !co2_validity_changed
     ) {
         return;
     }
@@ -208,6 +225,7 @@ void IAQMonitorApp::update_display_if_needed() {
     }
 
     first_live_dashboard_rendered_ = true;
+    last_displayed_co2_valid_ = latest_readings_.co2_valid;
     last_displayed_overall_score_ = assessment.overall_score;
     last_display_refresh_us_ = esp_timer_get_time();
 
@@ -216,9 +234,11 @@ void IAQMonitorApp::update_display_if_needed() {
         "Dashboard refreshed: %s",
         first_refresh
             ? "initial live data"
-            : overall_score_changed
-                ? "overall score change"
-                : "five-minute interval"
+            : co2_validity_changed
+                ? "CO2 availability change"
+                : overall_score_changed
+                    ? "overall score change"
+                    : "five-minute interval"
     );
 
     if (scd41_available_) {
@@ -274,6 +294,7 @@ void IAQMonitorApp::run() {
                         scd41_reading.co2_ppm;
 
                     latest_readings_.co2_valid = true;
+                    last_co2_measurement_us_ = esp_timer_get_time();
                 }
             }
         }
@@ -309,24 +330,17 @@ void IAQMonitorApp::run() {
 
         const esp_err_t error = pms5003_.read(pms_reading);
 
-        if (error == ESP_ERR_TIMEOUT) {
-            continue;
-        }
-
-        if (
-            error == ESP_ERR_INVALID_RESPONSE ||
-            error == ESP_ERR_INVALID_CRC
-        ) {
-            ESP_LOGW(TAG, "Invalid PMS5003 frame");
-            continue;
-        }
-
         if (error != ESP_OK) {
-            ESP_LOGE(
-                TAG,
-                "PMS5003 read error: %s",
-                esp_err_to_name(error)
-            );
+            if (
+                error == ESP_ERR_INVALID_RESPONSE ||
+                error == ESP_ERR_INVALID_CRC
+            ) {
+                ESP_LOGW(TAG, "Invalid PMS5003 frame");
+            } else if (error != ESP_ERR_TIMEOUT) {
+                ESP_LOGE(TAG, "PMS5003 read error: %s", esp_err_to_name(error));
+            }
+
+            update_display_if_needed(false);
             continue;
         }
 
@@ -350,7 +364,7 @@ void IAQMonitorApp::run() {
         latest_readings_.pm1_0_valid = true;
         latest_readings_.pm2_5_valid = true;
         latest_readings_.pm10_valid = true;
-        update_display_if_needed();
+        update_display_if_needed(true);
         vTaskDelay(pdMS_TO_TICKS(20));
     }
 }

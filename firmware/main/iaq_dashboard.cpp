@@ -367,12 +367,16 @@ void IAQDashboard::render(
     char voc_value[8];
     char nox_value[8];
 
-    std::snprintf(
-        co2_value,
-        sizeof(co2_value),
-        "%u",
-        static_cast<unsigned>(readings.co2_ppm)
-    );
+    if (readings.co2_valid) {
+        std::snprintf(
+            co2_value,
+            sizeof(co2_value),
+            "%u",
+            static_cast<unsigned>(readings.co2_ppm)
+        );
+    } else {
+        std::snprintf(co2_value, sizeof(co2_value), "--");
+    }
 
     std::snprintf(
         pm2_5_value,
